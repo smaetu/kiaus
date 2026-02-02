@@ -1,0 +1,48 @@
+{
+  "version": "1.0",
+  "last_modified": "2026-02-02T10:00:00.235377",
+  "network": {
+    "selected_ips": [
+      "194.1.1.101",
+      "194.1.1.102"
+    ],
+    "tcp_port": 30001,
+    "auto_use_real_ips": true,
+    "auto_read_us_ips": true,
+    "selected_ip_indices": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "us_adjustable": {
+    "ip_us_1": "192.168.1.101",
+    "ip_us_2": "192.168.1.25",
+    "ip_vus_1": "194.1.1.166",
+    "ip_vus_2": "194.1.1.166",
+    "port_udp_1": 30001,
+    "port_udp_2": 30002
+  },
+  "us_permanent": {
+    "ip_us_1": "194.1.1.101",
+    "ip_us_2": "194.1.1.102",
+    "ip_vus_1": "194.1.1.244",
+    "ip_vus_2": "194.1.1.244",
+    "subnet_mask": "255.255.255.0",
+    "gateway": "194.1.1.1"
+  },
+  "capture": {
+    "interface": "",
+    "output_dir": "./output"
+  },
+  "real_us_ips": {
+    "ip_us_1": "192.168.1.30",
+    "ip_us_2": "192.168.1.31"
+  },
+  "ui": {
+    "window_width": 1200,
+    "window_height": 800,
+    "log_autoscroll": true
+  }
+}

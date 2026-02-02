@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""
+Конвертация PCAP в BIN - v6 ФИНАЛЬНАЯ
+С детальной статистикой IP пакетов и фрагментов
+Показывает количество фрагментов, строк и их соотношение
+"""
+from scapy.all import PcapReader, IP, UDP
+import struct
+import sys
+
+print("="*60)
+print("Конвертация PCAP в BIN (v6 - детальная статистика)")
+print("="*60)
+
+pcap_file = sys.argv[1] if len(sys.argv) > 1 else 'capture_fixed.pcap'
+
+print(f"\nЧтение: {pcap_file}\n")
+
+# Храним фрагменты: {(src_ip, ip_id, packet_seq): {offset: data}}
+# packet_seq - порядковый номер пакета для разделения коллизий IP ID
+fragments = {}
+
+# Для определения канала по IP
+ip_to_channel = {
+    "194.1.1.101": 1,
+    "194.1.1.102": 2
+}
+
+# Временное хранилище для определения границ датаграмм
+# {(src_ip, ip_id): packet_seq} - последний номер для этого IP ID
+current_datagram = {}
+
+processed = 0
+skipped_wrong_ip = 0
+packet_sequence = 0  # Глобальный счётчик пакетов
+
+print("📦 Обработка...\n")
+
+with PcapReader(pcap_file) as pcap_reader:
+    for pkt in pcap_reader:
+        processed += 1
+        packet_sequence += 1
+        
+        if processed % 1000 == 0:
+            print(f"\rОбработано: {processed:,}", end='', flush=True)
+        
+        # Проверка наличия IP
+        if IP not in pkt:
+            continue
+        
+        ip_layer = pkt[IP]
+        src_ip = ip_layer.src
+        ip_id = ip_layer.id
+        frag_offset = ip_layer.frag * 8  # offset в байтах
+        more_fragments = bool(ip_layer.flags & 1)  # MF флаг
+        
+        # Проверяем что это наш IP
+        if src_ip not in ip_to_channel:
+            skipped_wrong_ip += 1
+            continue
+        
+        # Определяем к какой датаграмме относится этот фрагмент
+        datagram_key = (src_ip, ip_id)
+        
+        # Если это первый фрагмент новой датаграммы (offset=0)
+        if frag_offset == 0:
+            # Создаём новую датаграмму
+            if datagram_key not in current_datagram:
+                current_datagram[datagram_key] = packet_sequence
+            else:
+                # IP ID повторился - это НОВАЯ датаграмма!
+                # Создаём новый sequence number
+                packet_sequence += 1
+                current_datagram[datagram_key] = packet_sequence
+        
+        # Получаем sequence number для этой датаграммы
+        if datagram_key in current_datagram:
+            seq = current_datagram[datagram_key]
+        else:
+            # Фрагмент пришёл не по порядку (не первый)
+            # Создаём новую датаграмму с текущим sequence
+            seq = packet_sequence
+            current_datagram[datagram_key] = seq
+        
+        # Ключ для фрагментов: (src_ip, ip_id, sequence)
+        frag_key = (src_ip, ip_id, seq)
+        
+        # Создаём словарь для этого пакета если его нет
+        if frag_key not in fragments:
+            fragments[frag_key] = {}
+        
+        # Получаем payload IP пакета
+        ip_payload = bytes(ip_layer.payload)
+        
+        # Если это первый фрагмент (offset=0), отбрасываем UDP заголовок (8 байт)
+        if frag_offset == 0 and len(ip_payload) >= 8:
+            # Проверяем что это UDP
+            if UDP in pkt:
+                udp_data = bytes(pkt[UDP].payload)
+                fragments[frag_key][frag_offset] = udp_data
+            else:
+                # Если нет UDP заголовка, берём всё
+                fragments[frag_key][frag_offset] = ip_payload
+        else:
+            # Не первый фрагмент - берём весь payload
+            fragments[frag_key][frag_offset] = ip_payload
+        
+        # Если это последний фрагмент (MF=0 и offset>0), удаляем из отслеживания
+        if not more_fragments and frag_offset > 0:
+            if datagram_key in current_datagram:
+                del current_datagram[datagram_key]
+
+print(f"\n\n{'='*60}")
+print("СБОРКА ФРАГМЕНТОВ")
+print(f"{'='*60}")
+print(f"✓ Обработано IP пакетов: {processed:,}")
+print(f"✓ Пропущено (другие IP): {skipped_wrong_ip:,}")
+print(f"✓ Уникальных датаграмм: {len(fragments):,}")
+
+# Собираем фрагменты и разделяем по каналам
+packets_ch1 = {}
+packets_ch2 = {}
+
+# Используем просто порядковый номер для сохранения
+save_id_ch1 = 0
+save_id_ch2 = 0
+
+for (src_ip, ip_id, seq), frags in sorted(fragments.items(), key=lambda x: x[0][2]):
+    # Собираем все фрагменты по порядку offset
+    full_data = bytearray()
+    for offset in sorted(frags.keys()):
+        full_data.extend(frags[offset])
+    
+    # Определяем канал
+    channel = ip_to_channel[src_ip]
+    
+    if channel == 1:
+        packets_ch1[save_id_ch1] = bytes(full_data)
+        save_id_ch1 += 1
+    elif channel == 2:
+        packets_ch2[save_id_ch2] = bytes(full_data)
+        save_id_ch2 += 1
+
+# Подсчёт IP пакетов по источникам
+ip_packet_counts = {}
+for (src_ip, ip_id, seq), frags in fragments.items():
+    if src_ip not in ip_packet_counts:
+        ip_packet_counts[src_ip] = 0
+    ip_packet_counts[src_ip] += len(frags)
+
+# Статистика по каналам
+print(f"\n{'='*60}")
+print("СТАТИСТИКА ПО КАНАЛАМ")
+print(f"{'='*60}")
+
+for ch_num, packets, ch_name, ip_addr in [(1, packets_ch1, "Канал 1", "194.1.1.101"),
+                                            (2, packets_ch2, "Канал 2", "194.1.1.102")]:
+    print(f"\n{ch_name} ({ip_addr}):")
+    
+    # Количество IP пакетов
+    ip_pkt_count = ip_packet_counts.get(ip_addr, 0)
+    datagram_count = len(packets)
+    
+    print(f"  IP пакетов (фрагментов): {ip_pkt_count:,}")
+    print(f"  Строк (датаграмм): {datagram_count:,}")
+    
+    if datagram_count > 0 and ip_pkt_count > 0:
+        frags_per_datagram = ip_pkt_count / datagram_count
+        print(f"  Фрагментов на строку: {frags_per_datagram:.1f}")
+    
+    if packets:
+        print(f"  ✅ Все пакеты собраны!")
+        
+        # Анализ размеров
+        sizes = {}
+        for data in packets.values():
+            s = len(data)
+            sizes[s] = sizes.get(s, 0) + 1
+        
+        print(f"\n  📏 Размеры данных:")
+        for size, count in sorted(sizes.items(), key=lambda x: -x[1])[:5]:
+            print(f"     {size:,} байт: {count} пакетов")
+
+# Итоговая статистика
+total_ip_packets = sum(ip_packet_counts.values())
+total_datagrams = len(packets_ch1) + len(packets_ch2)
+
+print(f"\n{'='*60}")
+print("ИТОГОВАЯ СТАТИСТИКА")
+print(f"{'='*60}")
+print(f"Всего IP пакетов обработано: {processed:,}")
+print(f"Всего IP пакетов с данными: {total_ip_packets:,}")
+print(f"Всего строк (датаграмм): {total_datagrams:,}")
+if total_datagrams > 0:
+    print(f"Среднее фрагментов на строку: {total_ip_packets / total_datagrams:.1f}")
+
+# Сохранение
+print(f"\n{'='*60}")
+print("СОХРАНЕНИЕ В BIN")
+print(f"{'='*60}\n")
+
+# Сохраняем канал 1
+if packets_ch1:
+    with open('ch1.bin', 'wb') as f:
+        for save_id in sorted(packets_ch1.keys()):
+            data = packets_ch1[save_id]
+            f.write(struct.pack('<I', save_id))
+            f.write(struct.pack('<I', len(data)))
+            f.write(data)
+    
+    file_size = len(packets_ch1) * 8  # Заголовки
+    file_size += sum(len(d) for d in packets_ch1.values())  # Данные
+    print(f"✓ ch1.bin: {len(packets_ch1):,} пакетов, {file_size:,} байт")
+else:
+    print("⚠ ch1.bin: нет данных")
+
+# Сохраняем канал 2
+if packets_ch2:
+    with open('ch2.bin', 'wb') as f:
+        for save_id in sorted(packets_ch2.keys()):
+            data = packets_ch2[save_id]
+            f.write(struct.pack('<I', save_id))
+            f.write(struct.pack('<I', len(data)))
+            f.write(data)
+    
+    file_size = len(packets_ch2) * 8  # Заголовки
+    file_size += sum(len(d) for d in packets_ch2.values())  # Данные
+    print(f"✓ ch2.bin: {len(packets_ch2):,} пакетов, {file_size:,} байт")
+else:
+    print("⚠ ch2.bin: нет данных")
+
+print(f"\n{'='*60}")
+print("✅ ГОТОВО!")
+print(f"{'='*60}")
