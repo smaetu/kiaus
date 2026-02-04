@@ -240,33 +240,38 @@ class MainWindow(QMainWindow):
         if platform.system() == 'Windows' and '(' in interface:
             interface = interface.split('(')[0].strip()
 
-        # ВАЖНО: Используем IP из ПОЛЕЙ ВВОДА (не из dropdown!)
-        # Эти IP определяют с каких адресов УС выдаёт UDP
+        # IP источников UDP: настраиваемые + постоянные
         ip1 = self.ip_us_adj1_edit.text().strip()
         ip2 = self.ip_us_adj2_edit.text().strip()
+        ip3 = self.ip_us1_edit.text().strip()
+        ip4 = self.ip_us2_edit.text().strip()
         
         # Валидация интерфейса
         if not interface:
             QMessageBox.warning(self, "Ошибка", "Выберите сетевой интерфейс")
             return
         
-        # Валидация IP адресов
-        if not ip1 or not ip2:
+        # Валидация IP адресов (нужен хотя бы один)
+        all_ips = [ip for ip in [ip1, ip2, ip3, ip4] if ip]
+        if not all_ips:
             QMessageBox.warning(
                 self,
                 "Ошибка",
-                "Заполните поля:\n"
-                "• IP УС (настр.) 1\n"
-                "• IP УС (настр.) 2\n\n"
-                "Эти IP определяют с каких адресов УС будет выдавать UDP пакеты.\n\n"
-                "Примечание: Dropdown 'Выбор IP' используется только для TCP подключения (управление УС)."
+                "Заполните хотя бы одно поле IP УС:\n"
+                "• IP УС (настр.) 1/2\n"
+                "• IP УС (пост.) 1/2\n\n"
+                "Эти IP определяют с каких адресов УС будет выдавать UDP пакеты."
             )
             return
         
+        # Убираем дубликаты
+        seen = set()
+        all_ips = [x for x in all_ips if not (x in seen or seen.add(x))]
+
         # Валидация формата IP (если включена)
         if ENABLE_IP_VALIDATION:
             invalid_ips = []
-            for ip in [ip1, ip2]:
+            for ip in all_ips:
                 is_valid, error = self.validate_ip_address(ip)
                 if not is_valid:
                     invalid_ips.append(f"{ip}: {error}")
@@ -326,7 +331,7 @@ class MainWindow(QMainWindow):
         self.add_log(f"📡 НАЧАЛО UDP ЗАХВАТА", "success")
         self.add_log(f"Интерфейс: {interface}", "info")
         self.add_log("─" * 50, "info")
-        self.add_log(f"🎯 IP УС для UDP захвата: {ip1}, {ip2}", "success")
+        self.add_log(f"🎯 IP УС для UDP захвата: {', '.join(all_ips)}", "success")
         self.add_log(f"   (УС выдаёт UDP пакеты с этих адресов)", "info")
         self.add_log("─" * 50, "info")
         self.add_log(f"IP ВУС (настр.): {self.ip_vus_adj1_edit.text()}, {self.ip_vus_adj2_edit.text()}", "info")
@@ -339,7 +344,14 @@ class MainWindow(QMainWindow):
         self.add_log("═" * 50, "info")
         
         # Запуск потока
-        self.capture_worker = CaptureWorker(interface, ip1, ip2, output_dir, dumpcap_path=self.dumpcap_path)
+        # Канал 1: настраиваемый ip1 + постоянный ip3, Канал 2: настраиваемый ip2 + постоянный ip4
+        ch1_ips = [x for x in [ip1, ip3] if x]
+        ch2_ips = [x for x in [ip2, ip4] if x]
+        # Убираем дубликаты внутри канала
+        ch1_ips = list(dict.fromkeys(ch1_ips))
+        ch2_ips = list(dict.fromkeys(ch2_ips))
+
+        self.capture_worker = CaptureWorker(interface, ch1_ips, ch2_ips, output_dir, dumpcap_path=self.dumpcap_path)
         self.capture_worker.log_signal.connect(self.add_log)
         self.capture_worker.stats_signal.connect(self.update_stats)
         self.capture_worker.finished_signal.connect(self.capture_finished)

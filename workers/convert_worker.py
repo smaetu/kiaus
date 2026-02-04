@@ -54,29 +54,27 @@ class ConvertWorker(QObject):
                 # Запущено как Python скрипт
                 python_cmd = sys.executable
 
-            # Находим PCAP файлы для каждого канала с помощью glob
-            # dumpcap создаёт файлы вида: capture_ch1_00001_20260126120000.pcap
-            # tcpdump создаёт: capture_ch1.pcap, capture_ch1.pcap1, capture_ch1.pcap2
+            # Находим PCAP файлы
+            # Новый режим: один capture.pcap (или capture_00001_*.pcap при ротации)
+            # Старый режим: capture_ch1*.pcap + capture_ch2*.pcap
+            pcap_pattern = os.path.join(self.output_dir, 'capture*.pcap*')
+            all_pcap_files = sorted(glob.glob(pcap_pattern))
 
-            # Ищем все PCAP файлы для канала 1
-            ch1_pattern = os.path.join(self.output_dir, 'capture_ch1*.pcap*')
-            ch1_files = sorted(glob.glob(ch1_pattern))
+            self.log_signal.emit(f"📂 Найдено PCAP файлов: {len(all_pcap_files)}", "info")
 
-            # Ищем все PCAP файлы для канала 2
-            ch2_pattern = os.path.join(self.output_dir, 'capture_ch2*.pcap*')
-            ch2_files = sorted(glob.glob(ch2_pattern))
-
-            self.log_signal.emit(f"📂 Найдено PCAP файлов: Ch1={len(ch1_files)}, Ch2={len(ch2_files)}", "info")
-
-            # Старый режим: один PCAP файл
-            if not ch1_files and not ch2_files and self.pcap_file:
+            # Старый режим: один PCAP файл через аргумент
+            if not all_pcap_files and self.pcap_file:
                 self.log_signal.emit(f"📡 Режим: 1 PCAP файл ({self.pcap_file})", "info")
-                ch1_files = [self.pcap_file]  # Обрабатываем как канал 1
-                ch2_files = []
+                all_pcap_files = [self.pcap_file]
 
-            if not ch1_files and not ch2_files:
+            if not all_pcap_files:
                 self.finished_signal.emit(False, "PCAP файлы не найдены")
                 return
+
+            # Определяем режим: раздельные каналы (ch1/ch2) или объединённый файл
+            ch1_files = [f for f in all_pcap_files if 'capture_ch1' in os.path.basename(f)]
+            ch2_files = [f for f in all_pcap_files if 'capture_ch2' in os.path.basename(f)]
+            unified_files = [f for f in all_pcap_files if f not in ch1_files and f not in ch2_files]
 
             # Запуск convert_pcap_stream.py
             convert_script = os.path.join(self.output_dir, 'convert_pcap_stream.py')
@@ -103,67 +101,93 @@ class ConvertWorker(QObject):
             env = os.environ.copy()
             env['PYTHONIOENCODING'] = 'utf-8'
 
-            # Обрабатываем канал 1
-            for i, pcap_file in enumerate(ch1_files):
-                self.log_signal.emit(f"📦 Ch1 [{i+1}/{len(ch1_files)}]: {os.path.basename(pcap_file)}", "info")
+            if unified_files:
+                # Новый режим: один файл, скрипт сам разделит по IP
+                for i, pcap_file in enumerate(unified_files):
+                    self.log_signal.emit(f"📦 [{i+1}/{len(unified_files)}]: {os.path.basename(pcap_file)}", "info")
 
-                # Формируем аргументы
-                cmd_args = [python_cmd, convert_script, pcap_file, '--channel=1']
-                if i > 0:
-                    cmd_args.append('--append')
+                    cmd_args = [python_cmd, convert_script, pcap_file]
+                    if i > 0:
+                        cmd_args.append('--append')
 
-                result = subprocess.run(
-                    cmd_args,
-                    cwd=self.output_dir,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    env=env
-                )
+                    result = subprocess.run(
+                        cmd_args,
+                        cwd=self.output_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        env=env
+                    )
 
-                if result.stdout:
-                    all_output.append(result.stdout)
-                    # Логируем ключевые строки
-                    for line in result.stdout.split('\n'):
-                        if 'ch1.bin' in line and '✓' in line:
-                            self.log_signal.emit(f"  {line.strip()}", "info")
+                    if result.stdout:
+                        all_output.append(result.stdout)
+                        for line in result.stdout.split('\n'):
+                            if '.bin' in line and '✓' in line:
+                                self.log_signal.emit(f"  {line.strip()}", "info")
 
-                if result.returncode != 0:
-                    self.log_signal.emit(f"❌ Ошибка Ch1: {result.stderr}", "error")
-                    self.finished_signal.emit(False, f"Ошибка конвертации Ch1: {result.stderr}")
-                    return
+                    if result.returncode != 0:
+                        self.log_signal.emit(f"❌ Ошибка: {result.stderr}", "error")
+                        self.finished_signal.emit(False, f"Ошибка конвертации: {result.stderr}")
+                        return
 
-            # Обрабатываем канал 2
-            for i, pcap_file in enumerate(ch2_files):
-                self.log_signal.emit(f"📦 Ch2 [{i+1}/{len(ch2_files)}]: {os.path.basename(pcap_file)}", "info")
+                self.log_signal.emit(f"✓ Обработано: {len(unified_files)} PCAP файлов", "success")
+            else:
+                # Старый режим: раздельные ch1/ch2 файлы
+                for i, pcap_file in enumerate(ch1_files):
+                    self.log_signal.emit(f"📦 Ch1 [{i+1}/{len(ch1_files)}]: {os.path.basename(pcap_file)}", "info")
 
-                # Формируем аргументы
-                cmd_args = [python_cmd, convert_script, pcap_file, '--channel=2']
-                if i > 0:
-                    cmd_args.append('--append')
+                    cmd_args = [python_cmd, convert_script, pcap_file, '--channel=1']
+                    if i > 0:
+                        cmd_args.append('--append')
 
-                result = subprocess.run(
-                    cmd_args,
-                    cwd=self.output_dir,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    env=env
-                )
+                    result = subprocess.run(
+                        cmd_args,
+                        cwd=self.output_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        env=env
+                    )
 
-                if result.stdout:
-                    all_output.append(result.stdout)
-                    # Логируем ключевые строки
-                    for line in result.stdout.split('\n'):
-                        if 'ch2.bin' in line and '✓' in line:
-                            self.log_signal.emit(f"  {line.strip()}", "info")
+                    if result.stdout:
+                        all_output.append(result.stdout)
+                        for line in result.stdout.split('\n'):
+                            if 'ch1.bin' in line and '✓' in line:
+                                self.log_signal.emit(f"  {line.strip()}", "info")
 
-                if result.returncode != 0:
-                    self.log_signal.emit(f"❌ Ошибка Ch2: {result.stderr}", "error")
-                    self.finished_signal.emit(False, f"Ошибка конвертации Ch2: {result.stderr}")
-                    return
+                    if result.returncode != 0:
+                        self.log_signal.emit(f"❌ Ошибка Ch1: {result.stderr}", "error")
+                        self.finished_signal.emit(False, f"Ошибка конвертации Ch1: {result.stderr}")
+                        return
 
-            self.log_signal.emit(f"✓ Обработано: Ch1={len(ch1_files)}, Ch2={len(ch2_files)} PCAP файлов", "success")
+                for i, pcap_file in enumerate(ch2_files):
+                    self.log_signal.emit(f"📦 Ch2 [{i+1}/{len(ch2_files)}]: {os.path.basename(pcap_file)}", "info")
+
+                    cmd_args = [python_cmd, convert_script, pcap_file, '--channel=2']
+                    if i > 0:
+                        cmd_args.append('--append')
+
+                    result = subprocess.run(
+                        cmd_args,
+                        cwd=self.output_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        env=env
+                    )
+
+                    if result.stdout:
+                        all_output.append(result.stdout)
+                        for line in result.stdout.split('\n'):
+                            if 'ch2.bin' in line and '✓' in line:
+                                self.log_signal.emit(f"  {line.strip()}", "info")
+
+                    if result.returncode != 0:
+                        self.log_signal.emit(f"❌ Ошибка Ch2: {result.stderr}", "error")
+                        self.finished_signal.emit(False, f"Ошибка конвертации Ch2: {result.stderr}")
+                        return
+
+                self.log_signal.emit(f"✓ Обработано: Ch1={len(ch1_files)}, Ch2={len(ch2_files)} PCAP файлов", "success")
 
             self.progress_signal.emit(50)
 

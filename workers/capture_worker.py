@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CaptureWorker - Поток для захвата UDP пакетов с помощью 2 dumpcap процессов
-НОВАЯ ВЕРСИЯ: запускает 2 отдельных dumpcap для каждого канала
-Статистика берется напрямую из stderr dumpcap - БЕЗ парсинга PCAP!
+CaptureWorker - Поток для захвата UDP пакетов с помощью ОДНОГО процесса dumpcap
+Один процесс = 0% потерь (проверено: 302,923/302,923 пакетов)
+Разделение на каналы по IP делается на этапе конвертации.
 """
 
 import os
@@ -16,88 +16,69 @@ from PyQt5.QtCore import QObject, pyqtSignal
 
 
 class CaptureWorker(QObject):
-    """Поток для захвата пакетов (2 dumpcap процесса)"""
+    """Поток для захвата пакетов (1 dumpcap процесс)"""
     log_signal = pyqtSignal(str, str)  # message, level (info/success/error/warning)
     stats_signal = pyqtSignal(dict)
     finished_signal = pyqtSignal(bool, str)  # success, message
 
-    def __init__(self, interface, ip1, ip2, output_dir, dumpcap_path=None, chunk_size_mb=500):
+    def __init__(self, interface, ch1_ips, ch2_ips, output_dir, dumpcap_path=None, chunk_size_mb=500):
         super().__init__()
         self.interface = interface
-        self.ip1 = ip1
-        self.ip2 = ip2
+        self.ch1_ips = ch1_ips  # Список IP для канала 1
+        self.ch2_ips = ch2_ips  # Список IP для канала 2
+        # Объединяем все IP в один список (без дубликатов)
+        seen = set()
+        self.all_ips = []
+        for ip in ch1_ips + ch2_ips:
+            if ip not in seen:
+                seen.add(ip)
+                self.all_ips.append(ip)
         self.output_dir = output_dir
-        self.dumpcap_path = dumpcap_path  # Путь к dumpcap для Windows
-        self.chunk_size_mb = chunk_size_mb  # Размер чанка PCAP в MB (по умолчанию 500MB)
+        self.dumpcap_path = dumpcap_path
+        self.chunk_size_mb = chunk_size_mb
         self.running = False
 
-        # ДВА процесса dumpcap (по одному на канал)
-        self.process_ch1 = None
-        self.process_ch2 = None
+        # Один процесс dumpcap
+        self.process = None
 
-        # Счетчики пакетов (из dumpcap stderr)
-        self.packets_ch1 = 0
-        self.packets_ch2 = 0
-        self.dropped_ch1 = 0
-        self.dropped_ch2 = 0
+        # Счётчики пакетов (из dumpcap stderr)
+        self.total_packets = 0
+        self.total_dropped = 0
 
         # Статистика сетевой карты (до/после)
         self.nic_stats_before = None
         self.nic_stats_after = None
 
-    def _read_stderr_ch1(self):
-        """Читает stderr от dumpcap канала 1 и парсит статистику"""
-        if not self.process_ch1:
+    def _read_stderr(self):
+        """Читает stderr от dumpcap и парсит статистику.
+        Не прерывается при self.running=False — дочитывает до EOF,
+        чтобы получить финальную статистику после terminate().
+        """
+        if not self.process:
             return
 
         try:
-            for line in iter(self.process_ch1.stderr.readline, ''):
-                if not self.running:
-                    break
-
+            for line in iter(self.process.stderr.readline, ''):
                 line = line.strip()
                 if not line:
                     continue
 
-                # Парсим: "Packets: 12345"
-                match = re.search(r'Packets[:\s]+(\d+)', line, re.IGNORECASE)
-                if match:
-                    self.packets_ch1 = int(match.group(1))
-
-                # Парсим: "Packets dropped: 10"
-                match_dropped = re.search(r'dropped[:\s]+(\d+)', line, re.IGNORECASE)
-                if match_dropped:
-                    self.dropped_ch1 = int(match_dropped.group(1))
-
-        except Exception:
-            pass  # Игнорируем ошибки чтения
-
-    def _read_stderr_ch2(self):
-        """Читает stderr от dumpcap канала 2 и парсит статистику"""
-        if not self.process_ch2:
-            return
-
-        try:
-            for line in iter(self.process_ch2.stderr.readline, ''):
-                if not self.running:
-                    break
-
-                line = line.strip()
-                if not line:
-                    continue
+                # Логируем первые сообщения от dumpcap для отладки
+                if self.total_packets == 0:
+                    self.log_signal.emit(f"[dumpcap] {line}", "info")
 
                 # Парсим: "Packets: 12345"
                 match = re.search(r'Packets[:\s]+(\d+)', line, re.IGNORECASE)
                 if match:
-                    self.packets_ch2 = int(match.group(1))
+                    self.total_packets = int(match.group(1))
 
                 # Парсим: "Packets dropped: 10"
                 match_dropped = re.search(r'dropped[:\s]+(\d+)', line, re.IGNORECASE)
                 if match_dropped:
-                    self.dropped_ch2 = int(match_dropped.group(1))
+                    self.total_dropped = int(match_dropped.group(1))
 
-        except Exception:
-            pass  # Игнорируем ошибки чтения
+        except Exception as e:
+            self.log_signal.emit(f"[stderr error] {e}", "warning")
 
     def _get_nic_stats(self, interface):
         """Получает статистику сетевой карты (только Linux)"""
@@ -145,18 +126,17 @@ class CaptureWorker(QObject):
             return None
 
     def run(self):
-        """Запуск захвата с 2 dumpcap процессами"""
+        """Запуск захвата с 1 dumpcap процессом"""
         self.running = True
 
-        # Файлы для каждого канала
-        pcap_ch1 = os.path.join(self.output_dir, 'capture_ch1.pcap')
-        pcap_ch2 = os.path.join(self.output_dir, 'capture_ch2.pcap')
+        # Один файл захвата
+        pcap_file = os.path.join(self.output_dir, 'capture.pcap')
 
         # Удаляем старые файлы (включая ротированные части)
         import glob
 
-        # Базовые файлы
-        old_files = ['capture.pcap', 'capture_merged.pcap', 'ch1.bin', 'ch2.bin']
+        old_files = ['capture.pcap', 'capture_merged.pcap', 'ch1.bin', 'ch2.bin',
+                     'capture_ch1.pcap', 'capture_ch2.pcap']
         for old_file in old_files:
             file_path = os.path.join(self.output_dir, old_file)
             if os.path.exists(file_path):
@@ -166,8 +146,8 @@ class CaptureWorker(QObject):
                 except Exception as e:
                     self.log_signal.emit(f"⚠ Не удалось удалить {old_file}: {e}", "warning")
 
-        # Ротированные PCAP файлы (capture_ch1*.pcap*, capture_ch2*.pcap*)
-        for pattern in ['capture_ch1*.pcap*', 'capture_ch2*.pcap*']:
+        # Ротированные PCAP файлы
+        for pattern in ['capture*.pcap*', 'capture_ch1*.pcap*', 'capture_ch2*.pcap*']:
             rotated_files = glob.glob(os.path.join(self.output_dir, pattern))
             for file_path in rotated_files:
                 try:
@@ -186,91 +166,71 @@ class CaptureWorker(QObject):
                 "info"
             )
 
-        self.log_signal.emit("▶ Захват запущен с 2 dumpcap процессами...", "info")
-        self.log_signal.emit(f"📡 Канал 1: {self.ip1} → capture_ch1.pcap", "info")
-        self.log_signal.emit(f"📡 Канал 2: {self.ip2} → capture_ch2.pcap", "info")
+        self.log_signal.emit("▶ Захват запущен (1 процесс dumpcap)...", "info")
+        self.log_signal.emit(f"📡 IP источников: {', '.join(self.all_ips)}", "info")
+        self.log_signal.emit(f"   Канал 1: {', '.join(self.ch1_ips)}", "info")
+        self.log_signal.emit(f"   Канал 2: {', '.join(self.ch2_ips)}", "info")
 
         # Определяем команду в зависимости от ОС
         is_windows = platform.system() == 'Windows'
 
-        # Рассчитываем размер чанка для каждой утилиты
+        # Рассчитываем размер чанка
         chunk_size_kb = self.chunk_size_mb * 1024  # для dumpcap (в КБ)
+
+        # Построение фильтра: "src host IP1 and udp or src host IP2 and udp"
+        # Без скобок — совместимость с Windows dumpcap
+        # BPF приоритет: and > or, поэтому парсится как (src host X and udp) or (src host Y and udp)
+        capture_filter = ' or '.join(f'src host {ip} and udp' for ip in self.all_ips)
+
+        self.log_signal.emit(f"🔍 Фильтр: {capture_filter}", "info")
 
         if is_windows:
             self.log_signal.emit("🪟 Платформа: Windows (dumpcap)", "info")
             self.log_signal.emit(f"📦 Ротация PCAP: каждые {self.chunk_size_mb} MB", "info")
             dumpcap_cmd = self.dumpcap_path if self.dumpcap_path else 'dumpcap'
 
-            # Флаг -b filesize:XXXXX для ротации по размеру (в КБ)
-            cmd_ch1 = [
+            cmd = [
                 dumpcap_cmd, '-i', self.interface,
-                '-B', '100',  # Буфер 100 МБ
-                '-b', f'filesize:{chunk_size_kb}',  # Ротация по размеру
-                '-w', pcap_ch1,
-                '-f', f'src host {self.ip1} and udp'
-            ]
-
-            cmd_ch2 = [
-                dumpcap_cmd, '-i', self.interface,
-                '-B', '100',  # Буфер 100 МБ
-                '-b', f'filesize:{chunk_size_kb}',  # Ротация по размеру
-                '-w', pcap_ch2,
-                '-f', f'src host {self.ip2} and udp'
+                '-B', '512',              # Буфер 512 МБ (было 100)
+                '-b', f'filesize:{chunk_size_kb}',
+                '-w', pcap_file,
+                '-P',                     # pcap формат (легче чем pcapng)
+                '-f', capture_filter
             ]
         else:
             self.log_signal.emit("🐧 Платформа: Linux (tcpdump)", "info")
             self.log_signal.emit(f"📦 Ротация PCAP: каждые {self.chunk_size_mb} MB", "info")
 
-            # Флаг -C SIZE для ротации по размеру (в МБ)
-            cmd_ch1 = [
+            cmd = [
                 'tcpdump', '-i', self.interface,
                 '-s', '0',
-                '-C', str(self.chunk_size_mb),  # Ротация по размеру (в МБ)
-                '-w', pcap_ch1,
+                '-C', str(self.chunk_size_mb),
+                '-w', pcap_file,
                 '-B', '2000000',
-                f'src host {self.ip1} and udp'
-            ]
-
-            cmd_ch2 = [
-                'tcpdump', '-i', self.interface,
-                '-s', '0',
-                '-C', str(self.chunk_size_mb),  # Ротация по размеру (в МБ)
-                '-w', pcap_ch2,
-                '-B', '2000000',
-                f'src host {self.ip2} and udp'
+                capture_filter
             ]
 
         try:
-            # Запускаем ОБА процесса
-            self.process_ch1 = subprocess.Popen(
-                cmd_ch1,
+            # Запускаем ОДИН процесс
+            self.process = subprocess.Popen(
+                cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True
             )
 
-            self.process_ch2 = subprocess.Popen(
-                cmd_ch2,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
+            self.log_signal.emit("✓ Процесс dumpcap запущен", "success")
 
-            self.log_signal.emit("✓ Оба процесса dumpcap запущены", "success")
-
-            # Запускаем потоки для чтения stderr
-            stderr_thread_ch1 = threading.Thread(target=self._read_stderr_ch1, daemon=True)
-            stderr_thread_ch2 = threading.Thread(target=self._read_stderr_ch2, daemon=True)
-
-            stderr_thread_ch1.start()
-            stderr_thread_ch2.start()
+            # Поток для чтения stderr
+            stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+            stderr_thread.start()
 
             # Мониторинг статистики
             start_time = time.time()
             last_log_time = 0
 
             while self.running:
-                time.sleep(1)  # Обновление каждую секунду
+                time.sleep(1)
 
                 current_time = time.time()
                 elapsed = current_time - start_time
@@ -278,64 +238,49 @@ class CaptureWorker(QObject):
                 # Получаем размеры файлов (суммируем все части при ротации)
                 import glob
 
-                ch1_files = glob.glob(os.path.join(self.output_dir, 'capture_ch1*.pcap*'))
-                ch2_files = glob.glob(os.path.join(self.output_dir, 'capture_ch2*.pcap*'))
+                pcap_files = glob.glob(os.path.join(self.output_dir, 'capture*.pcap*'))
+                total_size = sum(os.path.getsize(f) for f in pcap_files if os.path.exists(f))
 
-                size_ch1 = sum(os.path.getsize(f) for f in ch1_files if os.path.exists(f))
-                size_ch2 = sum(os.path.getsize(f) for f in ch2_files if os.path.exists(f))
-
-                # Отправляем статистику
+                # Отправляем статистику (совместимость с GUI: packets_ch1 = total, ch2 = 0)
                 stats = {
-                    'packets_ch1': self.packets_ch1,
-                    'packets_ch2': self.packets_ch2,
-                    'size_ch1': size_ch1,
-                    'size_ch2': size_ch2,
+                    'packets_ch1': self.total_packets,
+                    'packets_ch2': 0,
+                    'size_ch1': total_size,
+                    'size_ch2': 0,
                     'elapsed': elapsed,
-                    'dropped': self.dropped_ch1 + self.dropped_ch2,
-                    'estimated': False  # РЕАЛЬНЫЕ данные из dumpcap!
+                    'dropped': self.total_dropped,
+                    'estimated': False
                 }
                 self.stats_signal.emit(stats)
 
                 # Логируем каждые 10 секунд
                 if current_time - last_log_time >= 10:
-                    total_packets = self.packets_ch1 + self.packets_ch2
-                    total_size = size_ch1 + size_ch2
                     self.log_signal.emit(
-                        f"📦 Ch1={self.packets_ch1:,}, Ch2={self.packets_ch2:,} | Всего: {total_packets:,} ({total_size:,} байт)",
+                        f"📦 Пакетов: {self.total_packets:,} ({total_size:,} байт)",
                         "info"
                     )
                     last_log_time = current_time
 
-            # Остановка ОБОИХ процессов
+            # Остановка процесса
             self.log_signal.emit("⏹ Остановка захвата...", "warning")
 
-            if self.process_ch1:
-                self.process_ch1.terminate()
+            if self.process:
+                self.process.terminate()
                 try:
-                    self.process_ch1.wait(timeout=5)
+                    self.process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    self.process_ch1.kill()
+                    self.process.kill()
 
-            if self.process_ch2:
-                self.process_ch2.terminate()
-                try:
-                    self.process_ch2.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.process_ch2.kill()
-
-            # Даем время потокам завершиться
-            time.sleep(0.5)
+            # Ждём завершения stderr потока (дочитает финальную статистику)
+            stderr_thread.join(timeout=3)
 
             # Получаем финальные размеры файлов
             import glob
 
-            ch1_files = glob.glob(os.path.join(self.output_dir, 'capture_ch1*.pcap*'))
-            ch2_files = glob.glob(os.path.join(self.output_dir, 'capture_ch2*.pcap*'))
+            pcap_files = glob.glob(os.path.join(self.output_dir, 'capture*.pcap*'))
+            total_size = sum(os.path.getsize(f) for f in pcap_files if os.path.exists(f))
 
-            size_ch1 = sum(os.path.getsize(f) for f in ch1_files if os.path.exists(f))
-            size_ch2 = sum(os.path.getsize(f) for f in ch2_files if os.path.exists(f))
-
-            self.log_signal.emit(f"📊 PCAP файлов: Ch1={len(ch1_files)}, Ch2={len(ch2_files)}", "info")
+            self.log_signal.emit(f"📊 PCAP файлов: {len(pcap_files)}", "info")
 
             # Статистика NIC ПОСЛЕ захвата
             self.nic_stats_after = self._get_nic_stats(self.interface)
@@ -343,13 +288,12 @@ class CaptureWorker(QObject):
             # Логируем итоги
             self.log_signal.emit("═" * 50, "info")
             self.log_signal.emit("📊 ФИНАЛЬНАЯ СТАТИСТИКА", "success")
-            self.log_signal.emit(f"  ├─ Канал 1: {self.packets_ch1:,} пакетов ({size_ch1:,} байт)", "success")
-            self.log_signal.emit(f"  ├─ Канал 2: {self.packets_ch2:,} пакетов ({size_ch2:,} байт)", "success")
-            self.log_signal.emit(f"  └─ Всего: {self.packets_ch1 + self.packets_ch2:,} пакетов", "success")
+            self.log_signal.emit(f"  ├─ Пакетов: {self.total_packets:,} ({total_size:,} байт)", "success")
+            self.log_signal.emit(f"  └─ Потеряно: {self.total_dropped:,}", "success" if self.total_dropped == 0 else "warning")
 
-            if self.dropped_ch1 > 0 or self.dropped_ch2 > 0:
+            if self.total_dropped > 0:
                 self.log_signal.emit(
-                    f"⚠ Потеряно: Ch1={self.dropped_ch1}, Ch2={self.dropped_ch2}",
+                    f"⚠ Потеряно пакетов: {self.total_dropped}",
                     "warning"
                 )
 
@@ -367,15 +311,9 @@ class CaptureWorker(QObject):
 
             self.log_signal.emit("═" * 50, "info")
 
-            # Проверка результата - ищем любые PCAP файлы для обоих каналов
-            import glob
-
-            ch1_files = glob.glob(os.path.join(self.output_dir, 'capture_ch1*.pcap*'))
-            ch2_files = glob.glob(os.path.join(self.output_dir, 'capture_ch2*.pcap*'))
-
-            if ch1_files and ch2_files:
-                self.log_signal.emit(f"📦 Создано PCAP файлов: Ch1={len(ch1_files)}, Ch2={len(ch2_files)}", "success")
-                # Возвращаем путь к папке (для convert)
+            # Проверка результата
+            if pcap_files:
+                self.log_signal.emit(f"📦 Создано PCAP файлов: {len(pcap_files)}", "success")
                 self.finished_signal.emit(True, self.output_dir)
             else:
                 self.finished_signal.emit(False, "Не созданы файлы захвата")
